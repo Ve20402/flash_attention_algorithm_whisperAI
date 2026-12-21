@@ -30,6 +30,79 @@ Different stages use different configurations. UVM regression uses small paramet
 | `data/` | Sample input and analysis files. Generated tensor data is omitted from Git |
 | `docs/` | Detailed project, RTL, verification, and driver documentation |
 
+## Whisper encoder layer RTL
+
+`rtl/hdl/encoder_top.vhd` extends the attention accelerator to one encoder layer. The input is the hidden-state matrix after the audio convolution and positional embedding (or the output of the previous encoder layer).
+
+The processing order follows the [Whisper encoder block](https://github.com/openai/whisper/blob/main/whisper/model.py).
+
+1. Layer normalization and Q, K, V linear projections. Q is scaled by 1/8 and K has no bias.
+2. FlashAttention using `top_qkt_v2`, followed by the output projection and addition of the original input.
+3. Layer normalization, FC1 (512 to 2048), GELU, FC2 (2048 to 512), and addition of the first residual result.
+
+The default dimensions are those of Whisper Base. External memory holds the weights, activations and intermediate matrices. The RTL transfers and processes small tiles through a shared memory interface. The same linear projection hardware is reused for all six projections. All external words use signed Q6.18, including model weights and biases. The attention result is converted from Q14.34 back to Q6.18.
+
+The audio front end and the final normalization after the complete encoder stack belong outside this layer.
+
+`encoder_top` defaults to `ROWS_G=1500`, `HEADS=8`, `TILE_ROWS=32` and `KV_ROWS=64`. Smaller configurations can use fewer rows and heads, with 64 channels per head and an FFN width four times the model width. The supported ranges for `HEADS`, `TILE_ROWS` and `KV_ROWS` are 1–8, 1–32 and 1–64 respectively. Partial final tiles are supported.
+
+The linear block uses tiles of one row, eight output channels and 64 input channels, with one multiplier and eight partial sums. Each activation may be reused for the eight outputs in the tile.
+
+Layer normalization buffers one input row, calculates the variance with epsilon `1e-5`, and uses iterative integer square root and division. GELU uses the tanh approximation with a constant ROM of 513 samples over `[-8, 8]` and linear interpolation between samples. Outside that interval it approximates GELU by zero or the input, respectively.
+
+The top issues a read or write request to the external memory model. A transfer completes on a rising clock edge when both `mem_req` and `mem_ack` are high. For reads, `mem_rdata` must contain the requested word at that edge. For writes, the memory model stores `mem_wdata`. Consecutive transfers may occur on consecutive edges even if `mem_req` stays high. If acknowledgment is delayed, the request remains stable until it completes.
+
+Each request identifies a tensor and two zero-based indices (`mem_tensor`, `mem_row`, `mem_col`). The tensor identifiers are defined in `encoder_types_pkg.vhd`. Input, output and scratch activations are indexed `[row, channel]`. Linear weights use `[output_channel, input_channel]`, and biases and LayerNorm parameters use `[0, channel]`.
+
+With `R` rows, `C = 64 * HEADS` channels and `F = 4 * C`, the external memory model uses the following matrix shapes.
+
+| Tensor IDs | Shape |
+| --- | --- |
+| `ID_X`, `ID_Y`, `ID_LN1`, `ID_Q`, `ID_K`, `ID_V`, `ID_ATTN`, `ID_PROJ`, `ID_RES1`, `ID_LN2`, `ID_FF2` | `R × C` |
+| `ID_FF1` | `R × F` |
+| `ID_LN1_W`, `ID_LN1_B`, `ID_LN2_W`, `ID_LN2_B` | `1 × C` |
+| `ID_Q_W`, `ID_K_W`, `ID_V_W`, `ID_OUT_W` | `C × C` |
+| `ID_Q_B`, `ID_V_B`, `ID_OUT_B` | `1 × C` |
+| `ID_FC1_W`, `ID_FC1_B` | `F × C`, `1 × F` |
+| `ID_FC2_W`, `ID_FC2_B` | `C × F`, `1 × C` |
+
+Before starting the layer, preload `ID_X` and the parameter tensors (IDs 12–26). The other tensors are produced during processing. GELU replaces the FC1 result in `ID_FF1` in place. The final result is stored in `ID_Y`.
+
+Assert the active-high `rst` at startup. After reset, a rising edge on `run` starts the layer. `all_done` goes high after the final output write has completed and stays high until the next start or reset.
+
+For VHDL analysis, use VHDL-2008 and the following source order, with the paths relative to `rtl/hdl/`.
+
+```text
+fa_types_pkg.vhd
+memory.vhd
+exp_rom.vhd
+recip_rom.vhd
+datapath_v2.vhd
+controlpath_real.vhd
+top_qkt_v2.vhd
+encoder_types_pkg.vhd
+linear_top.vhd
+layer_norm_top.vhd
+gelu_top.vhd
+residual_top.vhd
+encoder_top.vhd
+encoder_stack_top.vhd
+```
+
+GHDL also requires `-frelaxed-rules` for the shared RAM variable in the existing `memory.vhd`. The encoder smoke test in `rtl/tb/tb_encoder_top.vhd` uses one row and one attention head by default. It checks LayerNorm, attention output, residuals and the final output with synthetic weights and periodic memory stalls. It passed in GHDL 4.1.0 with 64 final output words checked. Numerical comparison using real Whisper weights remains to be performed.
+
+## Whisper encoder stack RTL
+
+`rtl/hdl/encoder_stack_top.vhd` executes six encoder layers by default (`LAYERS_G=6`) using one instance of `encoder_top`. The FSM starts each layer after the previous layer completes. The result is the hidden-state matrix after the last encoder block, before the encoder's final normalization.
+
+The memory interface adds `mem_layer`, a zero-based index used to select the parameter set for tensor IDs 12–26. Preload these parameters for all layers and preload the initial hidden states in `ID_X`. Activation and scratch tensors always use `mem_layer=0` and are reused between layers.
+
+Two activation buffers alternate between input and output. The first layer reads `ID_X` and writes `ID_Y`. The second reads `ID_Y` and writes `ID_X`. This repeats for every layer without an additional matrix copy. When `all_done` goes high, `output_tensor` identifies the final buffer (`ID_X` for an even number of layers, `ID_Y` for an odd number). The other control and memory signals use the same protocol as `encoder_top`.
+
+The stack smoke test in `rtl/tb/tb_encoder_stack_top.vhd` passed in GHDL 4.1.0 with two consecutive layers, one row, one attention head and different synthetic parameter sets. It checks parameter selection and the output of each layer. The full six-layer configuration has not been simulated.
+
+The encoder UVM regression is described in [uvm/README.md](uvm/README.md). It uses the existing master/slave agent and sequencer classes with a memory-interface driver, monitors, an encoder reference model and grey-box checks of internal attention handshakes. Its three tests are configured in `uvm/scripts/encoder_tests.tsv` and launched with `uvm/scripts/run_encoder.tcl`. These UVM tests have not been compiled or run yet.
+
 ## Reproducing the UVM regression
 
 The UVM regression uses **Vivado 2025.2 and XSim**. Start Vivado without an open project and run:

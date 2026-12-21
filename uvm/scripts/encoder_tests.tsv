@@ -1,0 +1,4 @@
+name	seed	rows	heads	layers	b	bc	purpose
+directed	123	2	1	6	2	2	Six encoder layers with distinct parameters and no memory stalls
+random_stalls	124	3	2	3	2	2	Random signed data and weights, read/write stalls, two heads, partial Q/KV tiles and odd layer count
+reset_compute	125	2	1	2	2	2	Reset during FlashAttention in the second layer, then restart and check both layers
